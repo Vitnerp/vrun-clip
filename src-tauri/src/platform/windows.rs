@@ -9,6 +9,8 @@
 //!   then close it immediately. Decoding/encoding happens on another thread.
 //! * When text or files are present, images are not requested at all, so
 //!   apps that render bitmaps lazily (Excel) are never asked to do so.
+//! * Image-only content still held by an OLE clipboard window (Snipping
+//!   Tool) is read only after the owner flushes it, see `awaiting_flush`.
 
 use super::WatchConfig;
 use crate::model::{CapturedClip, ClipPayload, RawImage};
@@ -29,6 +31,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const DEBOUNCE_TIMER: usize = 1;
 const DEBOUNCE_MS: u32 = 120;
+/// How often we look again while waiting for an OLE owner to flush.
+const FLUSH_POLL_MS: u32 = 100;
+/// Longest we wait for an OLE owner to flush before reading anyway.
+const FLUSH_WAIT_MAX: Duration = Duration::from_millis(2000);
 
 /// HWND of our hidden message window (also used as clipboard owner).
 static MSG_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -72,6 +78,10 @@ struct ListenerState {
     on_clip: Callback,
     config: Arc<WatchConfig>,
     source_app: Option<String>,
+    /// When the last WM_CLIPBOARDUPDATE arrived.
+    updated_at: Option<std::time::Instant>,
+    /// Whether the current wait for an OLE flush was already logged.
+    flush_wait_logged: bool,
 }
 
 thread_local! {
@@ -85,7 +95,7 @@ pub fn start_watcher(config: Arc<WatchConfig>, on_clip: impl Fn(CapturedClip) + 
         .spawn(move || unsafe {
             let _ = formats();
             STATE.with(|s| {
-                *s.borrow_mut() = Some(ListenerState { on_clip: Box::new(on_clip), config, source_app: None })
+                *s.borrow_mut() = Some(ListenerState { on_clip: Box::new(on_clip), config, source_app: None, updated_at: None, flush_wait_logged: false })
             });
             let class = wide("VrunClipListener");
             let hinstance = GetModuleHandleW(std::ptr::null());
@@ -133,10 +143,19 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         match msg {
             WM_CLIPBOARDUPDATE => {
                 // Remember who copied *now*, read the data a bit later.
-                let app = clipboard_source_app();
+                let owner_app = exe_name_of_window(GetClipboardOwner());
                 STATE.with(|s| {
                     if let Some(st) = s.borrow_mut().as_mut() {
-                        st.source_app = app;
+                        // An OLE flush leaves no owner. If it follows a recent
+                        // update, the source is still whoever copied then.
+                        let recent = st.updated_at.is_some_and(|t| t.elapsed() < FLUSH_WAIT_MAX);
+                        st.source_app = match owner_app {
+                            Some(app) => Some(app),
+                            None if recent && st.source_app.is_some() => st.source_app.take(),
+                            None => exe_name_of_window(GetForegroundWindow()),
+                        };
+                        st.updated_at = Some(std::time::Instant::now());
+                        st.flush_wait_logged = false;
                     }
                 });
                 SetTimer(hwnd, DEBOUNCE_TIMER, DEBOUNCE_MS, None);
@@ -145,8 +164,20 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             WM_TIMER if wparam == DEBOUNCE_TIMER => {
                 KillTimer(hwnd, DEBOUNCE_TIMER);
                 STATE.with(|s| {
-                    if let Some(st) = s.borrow().as_ref() {
+                    if let Some(st) = s.borrow_mut().as_mut() {
                         if st.config.paused.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let waited = st.updated_at.map_or(Duration::MAX, |t| t.elapsed());
+                        if waited < FLUSH_WAIT_MAX && awaiting_flush() {
+                            if !st.flush_wait_logged {
+                                st.flush_wait_logged = true;
+                                log::info!(
+                                    "waiting for {} to flush its clipboard image",
+                                    st.source_app.as_deref().unwrap_or("owner")
+                                );
+                            }
+                            SetTimer(hwnd, DEBOUNCE_TIMER, FLUSH_POLL_MS, None);
                             return;
                         }
                         let max = st.config.max_bytes.load(Ordering::Relaxed);
@@ -164,6 +195,34 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
+    }
+}
+
+/// True while image-only content is still owned by an OLE clipboard window
+/// that has not flushed it yet.
+///
+/// Snipping Tool puts a screenshot on the clipboard as a promise (OLE delayed
+/// rendering), then ~0.3–0.6 s later opens the clipboard again to flush the
+/// real data and shows its notification. If we ask for the PNG before that,
+/// we force the render while holding the clipboard, and Snipping Tool's flush
+/// fails: no notification, and sometimes no image on the clipboard at all.
+/// After the flush the owner is gone and the data is plain, cheap to copy.
+fn awaiting_flush() -> bool {
+    if available(CF_UNICODETEXT as u32) || available(CF_HDROP as u32) {
+        return false; // we never request images in this case
+    }
+    let f = formats();
+    if !(available(f.png) || available(CF_DIBV5 as u32) || available(CF_DIB as u32)) {
+        return false;
+    }
+    unsafe {
+        let owner = GetClipboardOwner();
+        if owner.is_null() {
+            return false;
+        }
+        let mut buf = [0u16; 64];
+        let n = GetClassNameW(owner, buf.as_mut_ptr(), buf.len() as i32);
+        n > 0 && String::from_utf16_lossy(&buf[..n as usize]) == "CLIPBRDWNDCLASS"
     }
 }
 
@@ -392,11 +451,6 @@ fn exe_name_of_window(hwnd: HWND) -> Option<String> {
         let path = String::from_utf16_lossy(&buf[..len as usize]);
         path.rsplit('\\').next().map(str::to_string)
     }
-}
-
-/// Executable name of the app that just changed the clipboard.
-fn clipboard_source_app() -> Option<String> {
-    unsafe { exe_name_of_window(GetClipboardOwner()).or_else(|| exe_name_of_window(GetForegroundWindow())) }
 }
 
 pub fn foreground_window() -> isize {
